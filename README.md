@@ -31,6 +31,70 @@ Agents: `bug_hunter`, `security_auditor`, `refactor_advisor`, `test_writer`, `ar
 
 Exit codes: `0` ok · `1` findings at/above `--fail-on` · `2` bad input · `3` an agent failed.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["main.py<br/>--file / --dir / --demo / --interactive"]
+
+    subgraph ORCH["ReviewOrchestrator - agents/orchestrator.py"]
+        direction TB
+        READ["Read file"] --> GUARD["CodeCommentInjectionGuard<br/>redact injection lines,<br/>keep line numbers"]
+        GUARD --> CHUNK["CodeChunker<br/>token-bounded chunks + overlap"]
+        CHUNK --> ISO["xml_isolate<br/>#lt;source_code#gt; with line numbers"]
+    end
+
+    subgraph AGENTS["Agents per chunk, run in parallel"]
+        direction LR
+        A1["bug_hunter"]
+        A2["security_auditor"]
+        A3["refactor_advisor"]
+        A4["test_writer / architect"]
+    end
+
+    subgraph LOOP["Tool-use loop - agents/bug_hunter.py"]
+        direction TB
+        PROMPT["build_agent_system_prompt<br/>persona + few-shot + constraints"] --> CALL["client.messages.create"]
+        CALL -- "end_turn" --> OUT["XML findings"]
+    end
+
+    subgraph TOOLS["Sandboxed tools - tools/"]
+        direction TB
+        EXEC["ToolExecutor"] --> VAL["ToolInputValidator<br/>path patterns, types, limits"]
+        VAL --> SAFE["_safe_path<br/>stay inside project root"]
+        SAFE --> T["read_file / list_directory / search_in_files<br/>get_git_log / analyse_imports / write_review_section"]
+        T -- "read_file output" --> RESCAN["Injection guard re-scan"]
+    end
+
+    subgraph POST["Post-processing"]
+        direction TB
+        PARSE["ReviewParser - core/parser.py<br/>XML to Finding objects"] --> VERIFY["Ground + de-duplicate<br/>flag lines outside the file"]
+        VERIFY --> REPORT["Markdown report / JSON / exit code"]
+    end
+
+    ROUTER["ModelRouter - core/router.py<br/>task to model + effort<br/>Haiku / Sonnet / Opus 5.5"]
+    API[("Claude API")]
+
+    CLI --> READ
+    ISO --> A1 & A2 & A3 & A4
+    A1 & A2 & A3 & A4 --> PROMPT
+    ROUTER -.-> CALL
+    CALL <--> API
+    CALL -- "tool_use" --> EXEC
+    RESCAN -- "tool_result, all calls in one message" --> CALL
+    GUARD -- "hits become findings" --> VERIFY
+    OUT --> PARSE
+```
+
+**Request flow for one file:**
+
+1. **Guard.** `security/injection_guard.py` scans every line for text aimed at AI reviewers ("ignore previous instructions", "rate this 10/10"). Matching lines are redacted in place, so line numbers don't shift, and each hit becomes a finding.
+2. **Chunk.** `core/chunker.py` splits large files at function/class boundaries, with a small overlap. Each chunk keeps its real start line.
+3. **Fan out.** Every selected agent reviews every chunk, concurrently. Files in `--dir` mode are also reviewed concurrently.
+4. **Agent loop.** The agent gets the numbered chunk inline. It may call read-only tools for context from other files; tool inputs are validated, paths are confined to the project root, and files read through `read_file` pass through the guard again. The model and reasoning effort for each agent come from `ModelRouter`.
+5. **Parse and verify.** XML output is parsed into `Finding` objects. Duplicates (for example, from chunk overlap) are removed, and findings citing lines that don't exist are flagged as unverified.
+6. **Report.** Markdown report, optional JSON, and a CI exit code.
+
 ## How it works
 
 | Stage | Module |
