@@ -8,13 +8,15 @@ Records review quality scores, runs A/B tests between prompt variants,
 and uses an LLM to diagnose failure patterns and suggest improvements.
 """
 
+import re
 import time
 import logging
-import json
 import random
 from dataclasses import dataclass, field
 from typing import Optional
 import anthropic
+
+from core.router import ModelRouter, TaskType
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +75,9 @@ class PromptOptimizer:
       Observe → Diagnose failure mode → Hypothesize fix → A/B test → Measure → Refine
     """
 
-    def __init__(self, client: anthropic.Anthropic):
+    def __init__(self, client: anthropic.Anthropic, router: Optional[ModelRouter] = None):
         self.client = client
+        self.router = router or ModelRouter()
         self._feedback_log: list[ReviewFeedback] = []
         self._ab_tests: dict[str, tuple[PromptVariant, PromptVariant]] = {}
         self._refinement_history: list[dict] = []
@@ -91,10 +94,12 @@ class PromptOptimizer:
         # Auto-update any active A/B test for this agent
         test = self._ab_tests.get(feedback.agent_type)
         if test:
-            variant_a, variant_b = test
-            # Assign to whichever variant was used (by n_shots count)
-            target = variant_a if feedback.n_shots_used == variant_a.n_shots else variant_b
-            target.scores.append(feedback.quality_score)
+            # Assign to whichever variant was used (by n_shots count); ignore feedback
+            # from runs that used neither variant instead of polluting variant B.
+            for variant in test:
+                if feedback.n_shots_used == variant.n_shots:
+                    variant.scores.append(feedback.quality_score)
+                    break
 
     def create_ab_test(
         self,
@@ -198,15 +203,15 @@ Respond in this structure:
 </refinement>"""
 
         try:
+            config = self.router.get_config(TaskType.PROMPT_OPTIMIZE)
             resp = self.client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=600,
+                **config.request_kwargs(),
                 messages=[{"role": "user", "content": refinement_prompt}]
             )
-            raw = resp.content[0].text
+            # The first block may be a thinking block — join the text blocks only.
+            raw = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
 
             def extract(tag):
-                import re
                 m = re.search(rf"<{tag}>(.*?)</{tag}>", raw, re.DOTALL)
                 return m.group(1).strip() if m else ""
 

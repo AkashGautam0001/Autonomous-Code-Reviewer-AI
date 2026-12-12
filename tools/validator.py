@@ -17,7 +17,13 @@ class ValidationError(Exception):
     pass
 
 
-# Patterns that are NEVER allowed in tool inputs
+# Patterns that are NEVER allowed in path-like tool inputs.
+# They are deliberately NOT applied to free-text fields (review content, search
+# patterns): markdown uses backticks, and a security finding may legitimately
+# quote an injection payload it discovered. No tool ever invokes a shell, and
+# path containment is enforced separately by ToolExecutor._safe_path.
+PATH_FIELDS = ("file_path", "directory_path", "directory", "path")
+
 BLOCKED_PATTERNS = [
     r"\.\./",  # path traversal
     r"\.\.\\",  # windows path traversal
@@ -94,9 +100,16 @@ class ToolInputValidator:
         Run all validation checks for a tool call.
         Raises ValidationError with a descriptive message if anything is wrong.
         """
-        # Global checks on all string values
+        if not isinstance(inputs, dict):
+            raise ValidationError("Tool input must be a JSON object")
+
+        # Path fields: block traversal / shell / injection patterns
         for key, val in inputs.items():
-            if isinstance(val, str):
+            if key in PATH_FIELDS:
+                if not isinstance(val, str):
+                    raise ValidationError(f"Field '{key}' must be a string")
+                if "\x00" in val:
+                    raise ValidationError(f"Field '{key}' contains a NUL byte")
                 self._check_injection_patterns(val, key)
                 self._check_length(val, key)
 
@@ -122,11 +135,7 @@ class ToolInputValidator:
                 )
 
     def _check_length(self, value: str, field: str):
-        if len(value) > MAX_PATH_LENGTH and field in (
-            "file_path",
-            "directory_path",
-            "path",
-        ):
+        if len(value) > MAX_PATH_LENGTH and field in PATH_FIELDS:
             raise ValidationError(
                 f"Field '{field}' exceeds max length ({MAX_PATH_LENGTH})"
             )
@@ -147,17 +156,17 @@ class ToolInputValidator:
         # Check line range is sane
         start = inputs.get("start_line")
         end = inputs.get("end_line")
-        if start is not None and (not isinstance(start, int) or start < 1):
+        if start is not None and (isinstance(start, bool) or not isinstance(start, int) or start < 1):
             raise ValidationError("start_line must be a positive integer")
-        if end is not None and (not isinstance(end, int) or end < 1):
+        if end is not None and (isinstance(end, bool) or not isinstance(end, int) or end < 1):
             raise ValidationError("end_line must be a positive integer")
         if start and end and start > end:
             raise ValidationError(
                 f"start_line ({start}) cannot be greater than end_line ({end})"
             )
 
-        # Check actual file size if it exists
-        full_path = os.path.join(self.project_root, path)
+        # Check actual file size if it exists (absolute paths are resolved as-is)
+        full_path = path if os.path.isabs(path) else os.path.join(self.project_root, path)
         if (
             os.path.exists(full_path)
             and os.path.getsize(full_path) > MAX_FILE_SIZE_BYTES
@@ -185,7 +194,7 @@ class ToolInputValidator:
 
     def _validate_search(self, inputs: dict):
         pattern = inputs.get("pattern", "")
-        if not pattern:
+        if not isinstance(pattern, str) or not pattern:
             raise ValidationError("pattern is required")
         if len(pattern) > MAX_SEARCH_PATTERN_LENGTH:
             raise ValidationError(
@@ -206,6 +215,8 @@ class ToolInputValidator:
 
     def _validate_write_section(self, inputs: dict):
         content = inputs.get("content", "")
+        if not isinstance(content, str):
+            raise ValidationError("Review section content must be a string")
         if len(content) > 50_000:
             raise ValidationError("Review section content too long (max 50,000 chars)")
         if not content.strip():

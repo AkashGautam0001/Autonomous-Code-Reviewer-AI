@@ -1,44 +1,63 @@
 """
 agents/bug_hunter.py
 ━━━━━━━━━━━━━━━━━━━
-The core review agent. Runs the full tool-use loop to autonomously:
-  1. List the target directory
-  2. Read relevant files
-  3. Search for patterns
-  4. Analyse imports
-  5. Write structured findings
+The core review agent (used for every agent type: bug hunter, security auditor,
+refactor advisor, test writer, architect). Runs the tool-use loop:
+
+  1. Receives the sanitised, line-numbered code chunk inline
+  2. Optionally reads related files / searches / analyses imports for context
+  3. Produces structured XML findings that ReviewParser turns into Finding objects
 
 CONCEPTS APPLIED:
 - Tool-use loop (LLM decides → calls tool → receives result → continues)
-- Parallel tool calls (where the model fires multiple reads at once)
-- Chain-of-thought (<thinking> block before each finding)
-- Role prompting (senior engineer persona)
-- Stop sequences (delimit end of findings section)
-- Message roles (full conversation managed via ContextManager)
+- Parallel tool calls (all tool_use blocks of one turn run concurrently and
+  their results go back in a single user message)
+- Adaptive thinking + per-task effort (via ModelRouter)
+- Role prompting, XML output structure
 """
 
 import logging
-import json
+import concurrent.futures
 from typing import Optional
 import anthropic
 
 from core.router import ModelRouter, TaskType
 from core.parser import ReviewParser
-from tools.definitions import TOOL_SCHEMAS, ToolExecutor
+from tools.definitions import TOOL_SCHEMAS, ToolExecutor, TOOL_ERROR_PREFIX
 from prompts.all_prompts import build_agent_system_prompt
-from memory.context_manager import ContextManager
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_LOOP_ITERATIONS = 20   # prevent infinite loops
+MAX_TOOL_LOOP_ITERATIONS = 12   # prevent runaway loops; the last turn forces an answer
+MAX_PARALLEL_TOOLS = 4
+
+AGENT_TASKS = {
+    "bug_hunter": TaskType.BUG_DETECTION,
+    "security_auditor": TaskType.SECURITY_AUDIT,
+    "refactor_advisor": TaskType.REFACTOR_ADVICE,
+    "test_writer": TaskType.TEST_GENERATION,
+    "architect": TaskType.ARCHITECTURE_ANALYSIS,
+}
+
+FINAL_ANSWER_NUDGE = (
+    "You have used your tool budget. Do not call any more tools — "
+    "produce your final answer now in the required XML format."
+)
+
+
+class AgentError(RuntimeError):
+    """The agent could not produce a usable answer (refusal, truncation, ...)."""
+
+
+def text_of(content) -> str:
+    """Concatenate the text blocks of a response (skips thinking / tool_use blocks)."""
+    return "".join(getattr(b, "text", "") for b in content if getattr(b, "type", None) == "text")
 
 
 class BugHunterAgent:
     """
-    Autonomous bug-hunting agent. Runs a multi-turn tool-use loop
-    until it has fully reviewed the target file(s) and written its report.
-
-    CONCEPT APPLIED: Tool-use loop — LLM decides, calls tool, receives result, continues.
+    Autonomous review agent. Runs a multi-turn tool-use loop until the model
+    has produced its structured findings.
     """
 
     def __init__(
@@ -49,6 +68,8 @@ class BugHunterAgent:
         agent_type: str = "bug_hunter",
         n_shots: int = 2,
     ):
+        if agent_type not in AGENT_TASKS:
+            raise ValueError(f"Unknown agent type '{agent_type}'. Valid: {', '.join(AGENT_TASKS)}")
         self.client = client
         self.router = router
         self.executor = executor
@@ -60,16 +81,21 @@ class BugHunterAgent:
         self,
         target_path: str,
         language: str = "python",
-        context_manager: Optional[ContextManager] = None,
+        code_block: Optional[str] = None,
+        chunk_label: str = "",
     ) -> dict:
         """
-        Run the full autonomous review loop for a file or directory.
+        Run the review loop.
 
-        Returns a dict with:
-          - findings: list of parsed bug/security/etc findings
-          - raw_output: the model's final text
-          - tool_calls_made: count of tools invoked
-          - iterations: number of loop turns
+        Args:
+            target_path: the file under review (used for prompts and tool context)
+            language: programming language of the file
+            code_block: the sanitised, XML-isolated, line-numbered code to review.
+                        If omitted the agent must read the file with its tools.
+            chunk_label: e.g. "chunk 2/3, L120–L260" for multi-chunk files
+
+        Returns a dict with findings, raw_output, tool_calls_made, iterations,
+        model_used, and stop_reason.
         """
         system_prompt = build_agent_system_prompt(
             agent_type=self.agent_type,
@@ -77,135 +103,120 @@ class BugHunterAgent:
             file_path=target_path,
             n_shots=self.n_shots,
         )
+        config = self.router.get_config(AGENT_TASKS[self.agent_type])
+        logger.info(f"[{self.agent_type}] Reviewing {target_path} {chunk_label} "
+                    f"with {config.model} (effort={config.effort})")
 
-        # Task type → model + temperature
-        task_map = {
-            "bug_hunter": TaskType.BUG_DETECTION,
-            "security_auditor": TaskType.SECURITY_AUDIT,
-            "refactor_advisor": TaskType.REFACTOR_ADVICE,
-            "test_writer": TaskType.TEST_GENERATION,
-            "architect": TaskType.ARCHITECTURE_ANALYSIS,
-        }
-        task = task_map.get(self.agent_type, TaskType.BUG_DETECTION)
-        config = self.router.get_config(task)
+        messages: list[dict] = [{
+            "role": "user",
+            "content": self._build_initial_message(target_path, language, code_block, chunk_label),
+        }]
 
-        logger.info(f"[{self.agent_type}] Starting review of {target_path} "
-                    f"using {config.model} (temp={config.temperature})")
-
-        # Initial user message — kick off the loop
-        initial_message = self._build_initial_message(target_path, language)
-
-        # Use context manager if provided, otherwise fresh messages
-        if context_manager:
-            context_manager.add_turn("user", initial_message)
-            messages = context_manager.get_messages()
-        else:
-            messages = [{"role": "user", "content": initial_message}]
-
-        # ── THE TOOL-USE LOOP ─────────────────────────────────────────────────
         iterations = 0
         tool_calls_made = 0
         final_text = ""
+        stop_reason = None
 
         while iterations < MAX_TOOL_LOOP_ITERATIONS:
             iterations += 1
+            last_turn = iterations == MAX_TOOL_LOOP_ITERATIONS
 
-            response = self.client.messages.create(
-                model=config.model,
-                max_tokens=config.max_tokens,
-                temperature=config.temperature,
+            kwargs = dict(
+                **config.request_kwargs(),
                 system=system_prompt,
                 tools=TOOL_SCHEMAS,
-                stop_sequences=["</findings>", "</security_findings>",
-                                "</refactor_suggestions>", "</test_suite>",
-                                "</architecture_analysis>"],
                 messages=messages,
             )
+            if last_turn:
+                kwargs["tool_choice"] = {"type": "none"}
 
-            logger.debug(f"[{self.agent_type}] Iteration {iterations}: "
-                        f"stop_reason={response.stop_reason}, "
-                        f"blocks={len(response.content)}")
+            response = self.client.messages.create(**kwargs)
+            stop_reason = response.stop_reason
+            final_text += text_of(response.content)
 
-            # Collect all tool_use blocks from this response
+            if stop_reason == "end_turn" or stop_reason == "stop_sequence":
+                break
+
+            if stop_reason == "refusal":
+                details = getattr(response, "stop_details", None)
+                category = getattr(details, "category", None) if details else None
+                raise AgentError(f"Model declined the request (category={category})")
+
+            if stop_reason == "max_tokens":
+                # Keep whatever was produced; the parser may still recover complete findings.
+                logger.warning(f"[{self.agent_type}] Output truncated at max_tokens={config.max_tokens}")
+                if not final_text.strip():
+                    raise AgentError(f"Output truncated at max_tokens={config.max_tokens} with no findings")
+                break
+
+            if stop_reason == "pause_turn":
+                messages.append({"role": "assistant", "content": response.content})
+                continue
+
             tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
-            text_blocks = [b for b in response.content if b.type == "text"]
-
-            # Accumulate text output
-            for block in text_blocks:
-                final_text += block.text
-
-            # Check stop condition
-            if response.stop_reason == "end_turn" or response.stop_reason == "stop_sequence":
-                # Add stop sequence back if it was consumed
-                if response.stop_reason == "stop_sequence":
-                    final_text += response.stop_sequence or ""
-                logger.info(f"[{self.agent_type}] Loop complete after {iterations} iterations, "
-                           f"{tool_calls_made} tool calls")
+            if stop_reason != "tool_use" or not tool_use_blocks:
+                logger.warning(f"[{self.agent_type}] Unexpected stop_reason: {stop_reason}")
                 break
 
-            if response.stop_reason != "tool_use" or not tool_use_blocks:
-                logger.warning(f"[{self.agent_type}] Unexpected stop_reason: {response.stop_reason}")
-                break
+            tool_calls_made += len(tool_use_blocks)
+            tool_results: list[dict] = self._run_tools(tool_use_blocks)
+            if iterations == MAX_TOOL_LOOP_ITERATIONS - 1:
+                tool_results.append({"type": "text", "text": FINAL_ANSWER_NUDGE})
 
-            # ── PARALLEL TOOL EXECUTION ───────────────────────────────────────
-            # CONCEPT APPLIED: Parallel vs sequential tool calls
-            # The model may request multiple tool calls in one response — run them all
-            tool_results = []
-
-            for tool_block in tool_use_blocks:
-                tool_name = tool_block.name
-                tool_input = tool_block.input
-                tool_use_id = tool_block.id
-                tool_calls_made += 1
-
-                logger.info(f"[{self.agent_type}] Tool call: {tool_name}({list(tool_input.keys())})")
-
-                result_text = self.executor.execute(tool_name, tool_input)
-
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": result_text,
-                })
-
-            # Append assistant response + tool results to messages
+            # Pass the full content back unchanged (thinking blocks included).
             messages.append({"role": "assistant", "content": response.content})
             messages.append({"role": "user", "content": tool_results})
 
-            # Update context manager
-            if context_manager:
-                context_manager.add_turn("assistant", str(response.content))
-                context_manager.add_turn("user", str(tool_results))
-
-        else:
-            logger.warning(f"[{self.agent_type}] Hit max iterations ({MAX_TOOL_LOOP_ITERATIONS})")
-
-        # Parse structured output
-        findings = self.parser.parse_findings(final_text, agent_type=self.agent_type)
+        findings = self.parser.parse_findings(final_text, agent_type=self.agent_type,
+                                              file_path=target_path)
+        logger.info(f"[{self.agent_type}] Done: {len(findings)} finding(s), "
+                    f"{iterations} iteration(s), {tool_calls_made} tool call(s)")
 
         return {
             "agent_type": self.agent_type,
             "target": target_path,
+            "chunk": chunk_label,
             "findings": findings,
             "raw_output": final_text,
             "tool_calls_made": tool_calls_made,
             "iterations": iterations,
             "model_used": config.model,
+            "stop_reason": stop_reason,
         }
 
-    def _build_initial_message(self, target_path: str, language: str) -> str:
-        return f"""Please review the following for {self.agent_type.replace('_', ' ')}:
+    def _run_tools(self, tool_use_blocks) -> list[dict]:
+        """Execute all tool calls of one turn concurrently; keep the original order."""
+        def run(block):
+            logger.info(f"[{self.agent_type}] Tool call: {block.name}({list((block.input or {}).keys())})")
+            result = self.executor.execute(block.name, block.input or {})
+            entry = {"type": "tool_result", "tool_use_id": block.id, "content": result}
+            if result.startswith(TOOL_ERROR_PREFIX):
+                entry["is_error"] = True
+            return entry
 
-Target: {target_path}
-Language: {language}
+        if len(tool_use_blocks) == 1:
+            return [run(tool_use_blocks[0])]
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(MAX_PARALLEL_TOOLS, len(tool_use_blocks))
+        ) as pool:
+            return list(pool.map(run, tool_use_blocks))
 
-Start by:
-1. Using list_directory to understand the file structure (if reviewing a directory)
-2. Using read_file to read the target code
-3. Using analyse_imports to understand dependencies
-4. Using search_in_files to look for specific patterns if needed
-
-Then use write_review_section to save your findings, and produce your structured
-findings in the exact XML format specified.
-
-Begin now — use your tools to read the code before analysing it."""
+    def _build_initial_message(
+        self, target_path: str, language: str, code_block: Optional[str], chunk_label: str
+    ) -> str:
+        task = self.agent_type.replace("_", " ")
+        if code_block:
+            location = f" ({chunk_label})" if chunk_label else ""
+            return (
+                f"Perform a {task} review of the code below.\n\n"
+                f"Target: {target_path}{location}\nLanguage: {language}\n\n"
+                f"{code_block}\n\n"
+                "The code is already provided — do not re-read it. Use tools only if you need "
+                "context from other files (callers, helpers, imports). "
+                "Then give your answer in the exact XML format specified."
+            )
+        return (
+            f"Perform a {task} review.\n\nTarget: {target_path}\nLanguage: {language}\n\n"
+            "Read the target with read_file first, gather any context you need with the "
+            "other tools, then give your answer in the exact XML format specified."
+        )

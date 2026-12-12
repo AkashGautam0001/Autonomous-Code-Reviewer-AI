@@ -151,18 +151,22 @@ class CodeChunker:
         current_start = 0
         current_lines: list[str] = []
         current_tokens = 0
+        overlap_len = 0   # leading lines of current_lines carried over from the previous chunk
 
         i = 0
         while i < len(lines):
             line = lines[i]
             line_tokens = estimate_tokens(line + "\n")
 
-            # Check if adding this line would exceed limit
-            if current_tokens + line_tokens > self.max_tokens and current_lines:
-                # Find nearest split point at or before current position
+            # Check if adding this line would exceed limit. A chunk must contain at
+            # least one new line beyond the overlap, otherwise an oversized line
+            # (e.g. minified code) would loop forever.
+            if current_tokens + line_tokens > self.max_tokens and len(current_lines) > overlap_len:
+                # Find nearest split point at or before current position that still
+                # leaves new content in this chunk
                 nearest_split = i
                 for sp in reversed(split_points):
-                    if sp <= i and sp > current_start:
+                    if sp <= i and sp > current_start + overlap_len:
                         nearest_split = sp
                         break
 
@@ -179,9 +183,16 @@ class CodeChunker:
                     ))
 
                 # Start new chunk with overlap
-                overlap_start = max(0, nearest_split - OVERLAP_LINES)
+                overlap_start = max(current_start + 1, nearest_split - OVERLAP_LINES, 0)
+                overlap_start = min(overlap_start, nearest_split)
+                current_start = overlap_start
+                # Keep overlap small relative to the budget so it can't crowd out new code
+                while overlap_start < nearest_split and estimate_tokens(
+                        "\n".join(lines[overlap_start:nearest_split])) > self.max_tokens // 4:
+                    overlap_start += 1
                 current_start = overlap_start
                 current_lines = lines[overlap_start:nearest_split]
+                overlap_len = len(current_lines)
                 current_tokens = estimate_tokens("\n".join(current_lines))
                 i = nearest_split
                 continue

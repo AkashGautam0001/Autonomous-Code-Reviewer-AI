@@ -10,282 +10,222 @@ Usage:
   python main.py --dir ./src                   # Review entire directory
   python main.py --interactive                 # Interactive mode
   python main.py --test                        # Run all unit tests (no API key)
-  python main.py --budget                      # Use cheaper models (Haiku everywhere)
+  python main.py --budget                      # Use cheaper models
+  python main.py --dir ./src --fail-on high    # Exit 1 if any high/critical finding (CI)
+  python main.py --file x.py --json out.json   # Also write machine-readable results
+
+Exit codes: 0 ok · 1 findings at/above --fail-on · 2 bad input · 3 an agent failed
 """
 
 import sys
 import os
+import json
 import argparse
 import logging
 import subprocess
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(levelname)s | %(message)s",
-)
+# Windows consoles/pipes often default to cp1252, which can't encode the emoji and
+# spinner glyphs used in the output — switch the standard streams to UTF-8.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 for noisy in ("httpx", "anthropic", "urllib3"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
 
+SEVERITIES = ["critical", "high", "medium", "low", "info"]
 
-def run_demo():
-    """Review the bundled sample buggy code file."""
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich.rule import Rule
-    from rich.progress import Progress, SpinnerColumn, TextColumn
+
+def _write_text(path: str, text: str):
+    # Reports contain emoji — always write UTF-8 (Windows defaults to cp1252).
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def default_report_path(target: str) -> str:
+    if os.path.isdir(target):
+        return os.path.join(target, "devmind_report.md")
+    base, _ = os.path.splitext(target)
+    return f"{base}_devmind_review.md"
+
+
+def exceeds_threshold(findings, fail_on: str) -> bool:
+    """True if any (verified or unchecked) finding is at or above the fail-on severity."""
+    if not fail_on or fail_on == "none":
+        return False
+    limit = SEVERITIES.index(fail_on)
+    return any(f.severity_rank <= limit and f.verified is not False for f in findings)
+
+
+def print_summary(console, orchestrator, top_n: int = 5):
     from rich.table import Table
+    from rich.text import Text
     from rich import box
+    from core.parser import SEVERITY_ICONS
+
+    results = orchestrator.get_all_results()
+    for r in results:
+        if r.get("agent_type") == "guard":
+            console.print(f"  [yellow]🛡[/yellow] [bold]injection guard[/bold] — "
+                          f"{len(r['findings'])} redacted line(s) in {r['target']}")
+        elif r.get("error"):
+            console.print(f"  [red]✗ {r['agent_type']} failed on {r['target']}: {r['error']}[/red]")
+        else:
+            chunk = f" [{r['chunk']}]" if r.get("chunk") else ""
+            console.print(f"  [green]✓[/green] [bold]{r['agent_type']}[/bold]{chunk} — "
+                          f"{len(r['findings'])} findings | {r.get('tool_calls_made', 0)} tool calls | "
+                          f"{r.get('iterations', 0)} iterations | model: {r.get('model_used')}")
+
+    findings = orchestrator.all_findings()
+    console.print()
+    if not findings:
+        if any(r.get("error") for r in results):
+            console.print("[yellow]No findings — agents failed. Check credentials "
+                          "(`ant auth login` or ANTHROPIC_API_KEY) and the errors above.[/yellow]")
+        else:
+            console.print("[green]No issues found.[/green]")
+        return
+
+    by_sev: dict[str, int] = {}
+    for f in findings:
+        by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
+    table = Table(title="Finding Summary", box=box.ROUNDED, border_style="cyan")
+    table.add_column("Severity", style="bold")
+    table.add_column("Count", justify="right")
+    for sev in SEVERITIES:
+        if sev in by_sev:
+            table.add_row(f"{SEVERITY_ICONS[sev]} {sev.capitalize()}", str(by_sev[sev]))
+    console.print(table)
+
+    console.print("\n[bold]Top Findings:[/bold]")
+    for i, f in enumerate(sorted(findings, key=lambda f: (f.severity_rank, f.line or 0))[:top_n], 1):
+        where = f" — {os.path.basename(f.file_path or '')}:{f.line}" if f.line else ""
+        console.print(f"\n[bold]{i}. {SEVERITY_ICONS.get(f.severity, '•')} {f.severity.upper()}"
+                      f"[/bold] [dim]{f.agent_type}[/dim]{where}")
+        preview = f.content.strip()
+        console.print(Text(f"   {preview[:300]}{'...' if len(preview) > 300 else ''}", style="dim"))
+
+
+def run_review(target: str, agents: list[str], budget: bool = False, report_path: str = None,
+               json_path: str = None, fail_on: str = "none", banner: str = None) -> int:
+    """Review a file or directory, write reports, print a summary. Returns exit code."""
+    from rich.console import Console
+    from rich.progress import Progress, SpinnerColumn, TextColumn
     from agents.orchestrator import ReviewOrchestrator
 
     console = Console()
+    if not os.path.exists(target):
+        console.print(f"[red]Not found: {target}[/red]")
+        return 2
 
-    console.print()
-    console.rule("[bold cyan]DevMind AI — Autonomous Code Review Platform[/bold cyan]")
-    console.print(
-        "\n[dim]Concepts applied: Tool-use loop · CoT · Role prompting · XML tags · "
-        "System prompts · Negative constraints · Iterative refinement · "
-        "Injection defense · Tokenisation · Context windows · Model routing[/dim]\n"
-    )
+    try:
+        orchestrator = ReviewOrchestrator(agents=agents, budget_mode=budget, n_shots=2)
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        return 2
 
-    sample_file = os.path.join(os.path.dirname(__file__), "data", "sample_buggy_code.py")
-    if not os.path.exists(sample_file):
-        console.print(f"[red]Sample file not found: {sample_file}[/red]")
-        return
-
-    console.print(Panel(
-        f"[bold]Target:[/bold] {sample_file}\n"
-        f"[bold]Agents:[/bold] Bug Hunter · Security Auditor · Refactor Advisor\n"
-        f"[bold]Models:[/bold] claude-haiku (routing) → claude-sonnet (review)\n"
-        f"[bold]Shot mode:[/bold] Few-shot (2 examples per agent)\n"
-        f"[dim]The file contains intentional bugs, security issues, and a prompt injection attempt in a comment.[/dim]",
-        title="[yellow]Review Configuration[/yellow]",
-        border_style="yellow",
-    ))
-
-    console.print()
-
-    # Run the review
-    orchestrator = ReviewOrchestrator(
-        agents=["bug_hunter", "security_auditor", "refactor_advisor"],
-        n_shots=2,
-    )
-
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=console,
-    ) as progress:
-        task = progress.add_task("[cyan]Running autonomous review pipeline...", total=None)
-        results = orchestrator.review_file(sample_file)
-        progress.update(task, description="[green]Review complete!")
-
-    # Display results
-    console.print()
-    console.rule("[green]Results[/green]")
-
-    all_findings = []
-    for result in results:
-        all_findings.extend(result.get("findings", []))
-        agent = result.get("agent_type", "unknown")
-        calls = result.get("tool_calls_made", 0)
-        iters = result.get("iterations", 0)
-        model = result.get("model_used", "unknown")
-        error = result.get("error")
-
-        if error:
-            console.print(f"[red]Agent {agent} failed: {error}[/red]")
-        else:
-            console.print(f"  [green]✓[/green] [bold]{agent}[/bold] — "
-                         f"{len(result.get('findings', []))} findings | "
-                         f"{calls} tool calls | {iters} iterations | model: {model}")
-
-    # Summary table
-    console.print()
-    if all_findings:
-        severity_icons = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🟢", "info": "ℹ️"}
-        by_sev = {}
-        for f in all_findings:
-            by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
-
-        table = Table(title="Finding Summary", box=box.ROUNDED, border_style="cyan")
-        table.add_column("Severity", style="bold")
-        table.add_column("Count", justify="right")
-        for sev in ["critical", "high", "medium", "low", "info"]:
-            if sev in by_sev:
-                icon = severity_icons.get(sev, "")
-                table.add_row(f"{icon} {sev.capitalize()}", str(by_sev[sev]))
-        console.print(table)
-
-        # Show top findings
-        console.print()
-        console.print("[bold]Top Findings:[/bold]")
-        top = sorted(all_findings, key=lambda f: f.severity_rank)[:5]
-        for i, f in enumerate(top, 1):
-            icon = severity_icons.get(f.severity, "•")
-            console.print(f"\n[bold]{i}. {icon} {f.severity.upper()}[/bold]"
-                         + (f" — Line {f.line}" if f.line else ""))
-            preview = f.content.strip()[:300]
-            console.print(f"   [dim]{preview}{'...' if len(f.content) > 300 else ''}[/dim]")
-    else:
-        console.print("[yellow]No findings returned. Check API key and model availability.[/yellow]")
-
-    # Build and save report
-    report = orchestrator.build_report(sample_file)
-    report_path = os.path.join(os.path.dirname(__file__), "devmind_report.md")
-    with open(report_path, "w") as f:
-        f.write(report)
-    console.print(f"\n[green]✓[/green] Full report saved to: [bold]{report_path}[/bold]")
-
-    # Model routing report
-    routing = orchestrator.router.routing_report()
-    console.print(f"\n[dim]Model routing: {routing.get('by_model', {})}[/dim]")
-
-
-def run_file_review(file_path: str, budget: bool = False, agents: list = None):
-    """Review a single file."""
-    from rich.console import Console
-    from rich.progress import Progress, SpinnerColumn, TextColumn
-    from agents.orchestrator import ReviewOrchestrator, DEFAULT_AGENTS
-
-    console = Console()
-
-    if not os.path.exists(file_path):
-        console.print(f"[red]File not found: {file_path}[/red]")
-        sys.exit(1)
-
-    orchestrator = ReviewOrchestrator(
-        agents=agents or DEFAULT_AGENTS,
-        budget_mode=budget,
-        n_shots=2,
-    )
-
-    console.print(f"\n[cyan]Reviewing:[/cyan] {file_path}")
-    console.print(f"[dim]Budget mode: {'ON (Haiku everywhere)' if budget else 'OFF'}[/dim]\n")
+    if banner:
+        console.rule(banner)
+    console.print(f"\n[cyan]Reviewing:[/cyan] {target}")
+    console.print(f"[dim]Agents: {', '.join(orchestrator.agent_types)} | "
+                  f"budget mode: {'ON' if budget else 'OFF'}[/dim]\n")
 
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console) as p:
         task = p.add_task("[cyan]Running DevMind review...", total=None)
-        results = orchestrator.review_file(file_path)
+        if os.path.isdir(target):
+            orchestrator.review_directory(target)
+        else:
+            orchestrator.review_file(target)
         p.update(task, description="[green]Complete!")
 
-    report = orchestrator.build_report(file_path)
-    report_path = file_path.replace(os.path.splitext(file_path)[1], "_devmind_review.md")
-    with open(report_path, "w") as f:
-        f.write(report)
+    console.print()
+    print_summary(console, orchestrator)
 
-    all_findings = [f for r in results for f in r.get("findings", [])]
-    console.print(f"\n[green]✓[/green] {len(all_findings)} finding(s) — report: [bold]{report_path}[/bold]")
+    report_path = report_path or default_report_path(target)
+    _write_text(report_path, orchestrator.build_report(target))
+    console.print(f"\n[green]✓[/green] Report: [bold]{report_path}[/bold]")
+    if json_path:
+        _write_text(json_path, json.dumps(orchestrator.build_json(target), indent=2, default=str))
+        console.print(f"[green]✓[/green] JSON:   [bold]{json_path}[/bold]")
+
+    routing = orchestrator.router.routing_report()
+    console.print(f"[dim]Model routing: {routing.get('by_model', {})}[/dim]")
+
+    if exceeds_threshold(orchestrator.all_findings(), fail_on):
+        console.print(f"[red]Failing: findings at or above '{fail_on}' severity.[/red]")
+        return 1
+    if any(r.get("error") for r in orchestrator.get_all_results()):
+        console.print("[yellow]Review incomplete: one or more agents failed (exit code 3).[/yellow]")
+        return 3
+    return 0
 
 
-def run_directory_review(dir_path: str, budget: bool = False):
-    """Review an entire directory."""
+def run_interactive(budget: bool = False):
     from rich.console import Console
-    from rich.progress import Progress, SpinnerColumn, TextColumn
-    from agents.orchestrator import ReviewOrchestrator, DEFAULT_AGENTS
-
-    console = Console()
-    orchestrator = ReviewOrchestrator(agents=DEFAULT_AGENTS, budget_mode=budget, n_shots=2)
-
-    console.print(f"\n[cyan]Reviewing directory:[/cyan] {dir_path}\n")
-
-    with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console) as p:
-        task = p.add_task("[cyan]Scanning files...", total=None)
-        results = orchestrator.review_directory(dir_path)
-        p.update(task, description="[green]Complete!")
-
-    report = orchestrator.build_report(dir_path)
-    report_path = os.path.join(dir_path, "devmind_report.md")
-    with open(report_path, "w") as f:
-        f.write(report)
-
-    all_findings = [f for r in results for f in r.get("findings", [])]
-    console.print(f"\n[green]✓[/green] {len(all_findings)} total finding(s) across "
-                 f"{len(set(r.get('target') for r in results))} file(s)")
-    console.print(f"Report: [bold]{report_path}[/bold]")
-
-
-def run_interactive():
-    """Interactive review mode."""
-    from rich.console import Console
-    from rich.prompt import Prompt, Confirm
-    from agents.orchestrator import ReviewOrchestrator
+    from rich.prompt import Prompt
+    from agents.orchestrator import DEFAULT_AGENTS
 
     console = Console()
     console.rule("[bold cyan]DevMind AI — Interactive Mode[/bold cyan]")
-
-    orchestrator = ReviewOrchestrator(n_shots=2)
-
     while True:
         console.print()
-        target = Prompt.ask("[cyan]Enter file path to review (or 'quit')[/cyan]")
+        target = Prompt.ask("[cyan]File or directory to review (or 'quit')[/cyan]").strip()
         if target.lower() in ("quit", "q", "exit"):
             break
-
-        if not os.path.exists(target):
-            console.print(f"[red]File not found: {target}[/red]")
-            continue
-
-        agents_input = Prompt.ask(
-            "[cyan]Agents[/cyan]",
-            default="bug_hunter,security_auditor,refactor_advisor"
-        )
-        agents = [a.strip() for a in agents_input.split(",")]
-
-        results = orchestrator.review_file(target)
-        all_findings = [f for r in results for f in r.get("findings", [])]
-
-        console.print(f"\n[green]Found {len(all_findings)} issue(s)[/green]")
-        for i, f in enumerate(sorted(all_findings, key=lambda f: f.severity_rank)[:10], 1):
-            console.print(f"  {i}. [{f.severity}] {f.content[:100]}...")
-
-        if Confirm.ask("\nSave full report?", default=True):
-            report = orchestrator.build_report(target)
-            out = target + "_devmind.md"
-            with open(out, "w") as fp:
-                fp.write(report)
-            console.print(f"[green]Saved:[/green] {out}")
+        agents_input = Prompt.ask("[cyan]Agents[/cyan]", default=",".join(DEFAULT_AGENTS))
+        agents = [a.strip() for a in agents_input.split(",") if a.strip()]
+        run_review(target, agents, budget=budget)
 
 
-def run_tests():
-    """Run the full unit test suite."""
+def run_tests() -> int:
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "tests/test_all.py", "-v", "--tb=short"],
-        cwd=os.path.dirname(os.path.abspath(__file__))
+        [sys.executable, "-m", "pytest", os.path.join("test", "test_all.py"), "-v", "--tb=short"],
+        cwd=ROOT,
     )
-    sys.exit(result.returncode)
+    return result.returncode
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="DevMind AI — Autonomous Code Review Platform"
-    )
-    parser.add_argument("--demo", action="store_true", help="Run demo on sample buggy code")
-    parser.add_argument("--file", metavar="PATH", help="Review a specific file")
-    parser.add_argument("--dir", metavar="PATH", help="Review all code in a directory")
-    parser.add_argument("--interactive", action="store_true", help="Interactive review mode")
-    parser.add_argument("--test", action="store_true", help="Run unit tests (no API key needed)")
+    parser = argparse.ArgumentParser(description="DevMind AI — Autonomous Code Review Platform")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--demo", action="store_true", help="Run demo on sample buggy code (default)")
+    mode.add_argument("--file", metavar="PATH", help="Review a specific file")
+    mode.add_argument("--dir", metavar="PATH", help="Review all code in a directory")
+    mode.add_argument("--interactive", action="store_true", help="Interactive review mode")
+    mode.add_argument("--test", action="store_true", help="Run unit tests (no API key needed)")
     parser.add_argument("--budget", action="store_true", help="Use cheaper models (budget mode)")
-    parser.add_argument(
-        "--agents",
-        default="bug_hunter,security_auditor,refactor_advisor",
-        help="Comma-separated list of agents to run"
-    )
+    parser.add_argument("--agents", default="bug_hunter,security_auditor,refactor_advisor",
+                        help="Comma-separated agents: bug_hunter, security_auditor, "
+                             "refactor_advisor, test_writer, architect")
+    parser.add_argument("--output", metavar="PATH", help="Markdown report path")
+    parser.add_argument("--json", metavar="PATH", help="Also write JSON results to PATH")
+    parser.add_argument("--fail-on", choices=SEVERITIES[:-1] + ["none"], default="none",
+                        help="Exit with code 1 if any finding is at or above this severity")
     args = parser.parse_args()
 
-    agent_list = [a.strip() for a in args.agents.split(",")]
+    agents = [a.strip() for a in args.agents.split(",") if a.strip()]
+    common = dict(agents=agents, budget=args.budget, report_path=args.output,
+                  json_path=args.json, fail_on=args.fail_on)
 
     if args.test:
-        run_tests()
+        sys.exit(run_tests())
     elif args.file:
-        run_file_review(args.file, budget=args.budget, agents=agent_list)
+        sys.exit(run_review(args.file, **common))
     elif args.dir:
-        run_directory_review(args.dir, budget=args.budget)
+        sys.exit(run_review(args.dir, **common))
     elif args.interactive:
-        run_interactive()
+        run_interactive(budget=args.budget)
     else:
-        run_demo()
+        sample = os.path.join(ROOT, "data", "sample_buggy_code.py")
+        common["report_path"] = args.output or os.path.join(ROOT, "devmind_report.md")
+        sys.exit(run_review(sample, banner="[bold cyan]DevMind AI — Autonomous Code Review "
+                                           "Platform (demo)[/bold cyan]", **common))
 
 
 if __name__ == "__main__":

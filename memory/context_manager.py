@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 import anthropic
 
+from core.router import HAIKU
+
 logger = logging.getLogger(__name__)
 
 # Context budget allocation (tokens)
@@ -22,7 +24,7 @@ HISTORY_SUMMARY_TRIGGER = 0.70    # summarise when history uses >70% of history 
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast token estimation — code skews high, use 3.5 chars/token."""
+    """Fast token estimation — code skews high, ~3 chars/token (conservative)."""
     return max(1, len(text) // 3)
 
 
@@ -38,6 +40,12 @@ def estimate_messages_tokens(messages: list[dict]) -> int:
                 if isinstance(block, dict):
                     total += estimate_tokens(str(block.get("text", "") or block.get("content", "")))
     return total
+
+
+def _as_blocks(content) -> list:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content.strip() else []
+    return list(content)
 
 
 @dataclass
@@ -149,8 +157,9 @@ class ContextManager:
 
         try:
             resp = self.client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=400,
+                model=HAIKU,
+                max_tokens=2048,          # includes adaptive thinking tokens
+                output_config={"effort": "low"},
                 stop_sequences=["<end_summary>"],
                 messages=[{
                     "role": "user",
@@ -163,7 +172,10 @@ class ContextManager:
                     )
                 }]
             )
-            summary_text = resp.content[0].text.strip()
+            # The first block may be a thinking block — join the text blocks only.
+            summary_text = "".join(
+                b.text for b in resp.content if getattr(b, "type", None) == "text"
+            ).strip()
         except Exception as e:
             logger.warning(f"[ContextManager] Summarisation failed: {e} — using truncation fallback")
             summary_text = f"[Prior conversation compressed. {len(turns_to_summarise)} turns summarised.]"
@@ -197,7 +209,7 @@ class ContextManager:
         if not messages:
             return messages
 
-        fixed = [messages[0]]
+        fixed = [dict(messages[0])]
         for msg in messages[1:]:
             if msg["role"] == fixed[-1]["role"]:
                 # Merge with previous
@@ -205,8 +217,8 @@ class ContextManager:
                 if isinstance(prev["content"], str) and isinstance(msg["content"], str):
                     prev["content"] = prev["content"] + "\n\n" + msg["content"]
                 else:
-                    # For complex content, just append as string
-                    prev["content"] = str(prev["content"]) + "\n\n" + str(msg["content"])
+                    # Merge as content-block lists so tool_use / tool_result blocks survive
+                    prev["content"] = _as_blocks(prev["content"]) + _as_blocks(msg["content"])
             else:
                 fixed.append(dict(msg))
         return fixed
@@ -225,3 +237,5 @@ class ContextManager:
     def clear(self):
         """Clear conversation history (start fresh)."""
         self._turns = []
+        self._summaries_created = 0
+        self._tokens_saved = 0

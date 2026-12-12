@@ -8,8 +8,10 @@ CONCEPTS APPLIED:
 - Negative constraints (suppress hallucinated line numbers, fake CVEs)
 - System prompt design (5 layers)
 - XML tags for output structure
-- Chain-of-thought triggers
+- Chain-of-thought (native adaptive thinking — no <thinking> tags in the output)
 """
+
+from security.injection_guard import SECURITY_NOTE
 
 # ── PERSONAS ─────────────────────────────────────────────────────────────────
 
@@ -89,15 +91,6 @@ def get_user(user_id):
     result = conn.execute(f"SELECT * FROM users WHERE id = {user_id}")
     return result.fetchone()
 </code>
-<bug_analysis>
-<thinking>
-Step 1: What does this code do? Queries a database for a user by ID.
-Step 2: What can go wrong? The f-string directly interpolates user_id into SQL.
-Step 3: Can user_id be attacker-controlled? Yes — it comes from a function parameter.
-Step 4: What's the exploit? SQL injection: passing user_id="1; DROP TABLE users--"
-Step 5: What's the severity? Critical — data exfiltration and data destruction possible.
-Step 6: What's the fix? Parameterised query.
-</thinking>
 <findings>
 <bug severity="critical" line="3" type="sql_injection">
 SQL injection via f-string interpolation. An attacker controlling `user_id` can
@@ -124,14 +117,6 @@ async function fetchUserData(userId) {
     return data.name;
 }
 </code>
-<bug_analysis>
-<thinking>
-Step 1: Async function fetching user data via HTTP.
-Step 2: Line 3 calls response.json() — but json() returns a Promise in fetch API.
-Step 3: Missing await means data is a Promise object, not the parsed JSON.
-Step 4: data.name will be undefined — this silently returns undefined every time.
-Step 5: No error handling — what if the fetch fails or returns a non-200?
-</thinking>
 <findings>
 <bug severity="high" line="3" type="missing_await">
 Missing `await` on `response.json()`. Returns a Promise, not parsed JSON.
@@ -152,7 +137,8 @@ AFTER (full fix):
 </example>
 </examples>
 
-Follow the same thinking process and output structure for all bug analysis."""
+Reason through each candidate the same way (what the code does, how it breaks,
+under what input, how severe, what the fix is), then output only the <findings> block."""
 
 
 FEW_SHOT_SECURITY_EXAMPLES = """<examples>
@@ -163,14 +149,16 @@ def run_command(user_input):
     result = subprocess.run(f"ls {user_input}", shell=True, capture_output=True)
     return result.stdout
 </code>
-<security_finding severity="critical" cwe="CWE-78">
+<security_findings>
+<finding severity="critical" cwe="CWE-78" line="3">
 OS command injection via shell=True with user-controlled input.
 Attack: user_input = "; cat /etc/passwd" executes arbitrary commands.
-Fix: use shell=False with a list of arguments, validate input strictly.
+Fix: pass an argument list with shell=False and validate the input.
 
 BEFORE: subprocess.run(f"ls {user_input}", shell=True)
-AFTER:  subprocess.run(["ls", sanitized_path], shell=False)
-</security_finding>
+AFTER:  subprocess.run(["ls", "--", user_input], shell=False)
+</finding>
+</security_findings>
 </example>
 </examples>"""
 
@@ -233,7 +221,8 @@ CONSTRAINTS_BUG_HUNTER = """<constraints>
 Do NOT:
 - Report a bug without specifying the exact file path and line number
 - Use vague language like "this might cause issues" — state exactly how it breaks
-- Invent or guess at code you haven't been shown via read_file
+- Invent or guess at code you haven't been shown (inline or via read_file)
+- Use a line number that does not appear in the numbered source you were given
 - Flag style preferences as bugs (e.g., naming conventions)
 - Cite CVE numbers — we don't look up CVEs, only describe the vulnerability class
 - Report the same issue twice in different words
@@ -249,6 +238,7 @@ Do NOT:
 - Recommend overly complex security measures for simple, internal-only tools
 - Assume the worst about unvalidated inputs without seeing where they originate
 - Flag hardcoded values as "secrets" without confirming they appear to be credentials
+- Use a line number that does not appear in the numbered source you were given
 </constraints>"""
 
 CONSTRAINTS_REFACTOR = """<constraints>
@@ -268,6 +258,13 @@ Do NOT:
 - Write more than 10 test cases for a single function (focus on critical paths)
 - Use random data without setting a seed (tests must be deterministic)
 - Import modules that don't exist in the project
+</constraints>"""
+
+CONSTRAINTS_ARCHITECT = """<constraints>
+Do NOT:
+- Give generic advice that is not tied to specific code you were shown
+- Recommend a rewrite or new infrastructure when a local change fixes the concern
+- Report line-level bugs here — those belong to the bug hunter
 </constraints>"""
 
 
@@ -290,25 +287,26 @@ def build_agent_system_prompt(
         shots = FEW_SHOT_BUG_EXAMPLES if n_shots > 0 else ""
         constraints = CONSTRAINTS_BUG_HUNTER
         output_format = """<output_format>
-Think step by step in <thinking> tags before producing findings.
-Then output findings in this structure:
+Output findings in exactly this structure (line is a number or a range like "12-15"):
 <findings>
   <bug severity="critical|high|medium|low" line="N" type="bug_type">
-    Description. BEFORE/AFTER code if applicable.
+    What breaks, under what conditions, and the fix. BEFORE/AFTER code if applicable.
   </bug>
 </findings>
-If no bugs found: <findings><none>No bugs detected in this code.</none></findings>
+If no bugs found: <findings><none/></findings>
 </output_format>"""
 
     elif agent_type == "security_auditor":
         shots = FEW_SHOT_SECURITY_EXAMPLES if n_shots > 0 else ""
         constraints = CONSTRAINTS_SECURITY
         output_format = """<output_format>
+Output findings in exactly this structure:
 <security_findings>
   <finding severity="critical|high|medium|low" cwe="CWE-XXX" line="N">
     Vulnerability description. Attack scenario. Remediation steps with code.
   </finding>
 </security_findings>
+If no vulnerabilities found: <security_findings><none/></security_findings>
 </output_format>"""
 
     elif agent_type == "refactor_advisor":
@@ -316,13 +314,14 @@ If no bugs found: <findings><none>No bugs detected in this code.</none></finding
         constraints = CONSTRAINTS_REFACTOR
         output_format = """<output_format>
 <refactor_suggestions>
-  <suggestion priority="high|medium|low" pattern="pattern_name">
+  <suggestion priority="high|medium|low" pattern="pattern_name" line="N">
     <problem>What is wrong or suboptimal</problem>
     <benefit>Specific measurable benefit</benefit>
     <before>// original code</before>
     <after>// improved code</after>
   </suggestion>
 </refactor_suggestions>
+If nothing is worth refactoring: <refactor_suggestions><none/></refactor_suggestions>
 </output_format>"""
 
     elif agent_type == "test_writer":
@@ -342,7 +341,7 @@ Output in this structure:
 
     else:  # architect
         shots = ""
-        constraints = ""
+        constraints = CONSTRAINTS_ARCHITECT
         output_format = """<output_format>
 <architecture_analysis>
   <overview>High-level assessment</overview>
@@ -359,8 +358,13 @@ Output in this structure:
     return f"""{persona}
 
 <scope>
-You are performing a code review. Only analyse code you have actually read via tools.
+You are performing a code review. The code under review is given to you inline,
+inside <source_code> tags, with each line prefixed by its real line number in the file.
+Cite those line numbers exactly. Use the tools only when you need more context
+(a helper defined in another file, how a function is called, imports).
 Do not assume or guess at code you haven't seen.{file_context}
+
+{SECURITY_NOTE}
 </scope>
 
 {output_format}
